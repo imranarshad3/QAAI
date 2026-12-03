@@ -1,0 +1,30 @@
+# Verity QA API for a 512 MB host (Render free tier).
+#
+# No browser binaries. Chromium needs ~500 MB on its own, which on a 512 MB
+# instance gets the whole container OOM-killed mid-run, taking the API down with
+# it. Without the browser a run is recorded as an error and the API stays up,
+# which is the honest failure. Use ./Dockerfile on a host with real memory.
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    VERITY_HOST=0.0.0.0 \
+    VERITY_BROWSER_HEADLESS=true \
+    VERITY_DATA_DIR=/data \
+    VERITY_CORS_ORIGINS="https://verity-qa.vercel.app,http://localhost:5173" \
+    PORT=10000
+
+WORKDIR /srv
+
+COPY pyproject.toml ./
+COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini ./
+
+RUN pip install --no-cache-dir . \
+ && mkdir -p /data
+
+EXPOSE 10000
+
+# Tables are created at startup by the app's own lifespan; no migration step.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}"]
