@@ -277,19 +277,30 @@ function GenerateCases({
     >
       <div className="col">
         {generate.error && <ErrorNote error={generate.error} />}
-        {!providers.loading &&
-          (configured.length > 0 ? (
-            <Note tone="info">
-              AI generation is ready — configured provider{configured.length > 1 ? "s" : ""}:{" "}
-              {configured.join(", ")}. The first available model is used when no model is
-              selected under AI Providers.
-            </Note>
-          ) : (
-            <Note>
-              Generation needs an AI provider key in the server environment. Without one, write
-              cases by hand — every manual feature keeps working.
-            </Note>
-          ))}
+        {/*
+          Provider status has three distinct states and they must never be
+          conflated: while the check is loading we know nothing; if the check
+          itself fails (server asleep, token mismatch, network error) the
+          failure is the news — rendering "no key configured" then is a lie
+          that has recurred after every deploy. Only a successful fetch that
+          reports zero configured providers means no key is set.
+        */}
+        {providers.loading ? (
+          <Note tone="info">Checking AI provider status…</Note>
+        ) : providers.error ? (
+          <ErrorNote error={providers.error} onRetry={providers.reload} />
+        ) : configured.length > 0 ? (
+          <Note tone="info">
+            AI generation is ready — configured provider{configured.length > 1 ? "s" : ""}:{" "}
+            {configured.join(", ")}. The first available model is used when no model is
+            selected under AI Providers.
+          </Note>
+        ) : (
+          <Note>
+            Generation needs an AI provider key in the server environment. Without one, write
+            cases by hand — every manual feature keeps working.
+          </Note>
+        )}
         <Loadable
           state={reqs}
           empty={
