@@ -182,15 +182,40 @@ async def list_models(provider: str) -> list[str]:
     return await adapter.list_models()
 
 
+# Ranked substrings a usable chat model should contain, per provider. Each
+# entry is a set of substrings that must ALL match (case-insensitive) against
+# a model id from the provider's live list. gemini-2.5-flash and
+# openai/gpt-oss-120b are first because they proved usable for structured
+# test design; gpt-oss-120b generated cases live on Dec 4, 2026.
+_MODEL_PREFERENCES: dict[str, tuple[tuple[str, ...], ...]] = {
+    "gemini": (("gemini-2.5-flash",), ("gemini-2.5-pro",)),
+    "groq": (("openai/gpt-oss-120b",), ("openai/gpt-oss-20b",)),
+    "nvidia": (("llama-3.1", "instruct"), ("kimi",)),
+}
+
+# Substrings that mark a model as almost certainly not a usable chat model
+# for structured generation (audio, embeddings, guard/detector, image, TTS,
+# code-only, preview builds). Used only when no preference matched.
+_NON_CHAT_MARKERS = (
+    "whisper", "embedding", "guard", "image", "tts", "starcoder",
+    "antigravity", "preview", "detector", "rerank", "code",
+)
+
+
 async def _auto_select_model(adapter: AIProvider, name: str) -> str | None:
-    """Pick the first live model when no model was chosen for a provider.
+    """Pick a usable model from the provider's live list when none was chosen.
 
     Routes are re-seeded with an empty model after every server restart (the
     database is ephemeral), so a configured provider would otherwise refuse
-    every call until someone re-picks a model by hand. The choice comes from
-    the provider's own live model list, never from a hardcoded id. Returns
-    None when the list cannot be fetched or is empty; the caller then keeps
-    the existing 'no model selected' path.
+    every call until someone re-picks a model by hand.
+
+    The first model of a live list is often unusable for structured test
+    design — a preview/antigravity build, an audio or embedding model, a code
+    model — so the choice is preference-ordered, not models[0]: first a
+    per-provider ranked list of substrings (each entry must match in full),
+    then the first model that is not obviously non-chat, and only as a last
+    resort the first model of the list. Preferences are fallbacks, never a
+    pinned id: the live list still decides what exists.
     """
     try:
         models = await adapter.list_models()
@@ -200,6 +225,18 @@ async def _auto_select_model(adapter: AIProvider, name: str) -> str | None:
     if not models:
         log.warning("ai auto-select: %s returned no models", name)
         return None
+    lowered = [(model, model.lower()) for model in models]
+    for wanted in _MODEL_PREFERENCES.get(name, ()):
+        for model, low in lowered:
+            if all(part in low for part in wanted):
+                return model
+    for model, low in lowered:
+        if not any(marker in low for marker in _NON_CHAT_MARKERS):
+            return model
+    log.warning(
+        "ai auto-select: every %s model looks non-chat; using %s as a last resort",
+        name, models[0],
+    )
     return models[0]
 
 
@@ -246,7 +283,7 @@ async def call_with_routing(
         model = route.model if index == 0 else route.fallback_models.get(name, "")
         if not model:
             # No model was ever picked (the usual state after a restart, when
-            # routes are re-seeded with an empty model): auto-select the first
+            # routes are re-seeded with an empty model): auto-select a usable
             # model from this configured provider's live list instead of
             # failing. A list failure or an empty list keeps the old error.
             model = await _auto_select_model(adapter, name) or ""
@@ -278,8 +315,21 @@ async def call_with_routing(
             except AIError as exc:
                 last_error = exc
                 if exc.code in TERMINAL_ERRORS:
+                    # Terminal failures used to fall through silently: no
+                    # "ai call failed" line at all, so a dead primary looked
+                    # like it was never tried (live, Dec 4: Gemini's
+                    # schema-retry failure left no failure line before Groq
+                    # was attempted). Log it before moving on.
+                    log.warning(
+                        "ai call failed (%s attempt %d): %s; not retrying (terminal)",
+                        name, attempt, exc.code,
+                    )
                     break  # move to the next provider, do not retry this one
                 if attempt > route.max_retries:
+                    log.warning(
+                        "ai call failed (%s attempt %d): %s; no more retries",
+                        name, attempt, exc.code,
+                    )
                     break
                 delay = exc.retry_after_s if exc.retry_after_s else min(2.0 ** attempt, 20.0)
                 log.warning(
