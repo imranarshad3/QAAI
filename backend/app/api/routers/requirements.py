@@ -46,10 +46,10 @@ async def upload_document(project_id: str, session: SessionDep, actor: ActorDep,
     settings = get_settings()
 
     payload = await file.read(settings.max_upload_bytes + 1)
-    validate_upload(file.filename or "", len(payload), file.content_type or "")
-    check_magic(file.filename or "", payload)
+    ext = validate_upload(file.filename or "", file.content_type or "", len(payload))
+    check_magic(ext, payload)
 
-    path = safe_storage_path(settings.data_dir / "uploads" / project_id, file.filename or "")
+    path = safe_storage_path(project_id, ext)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
 
@@ -59,14 +59,15 @@ async def upload_document(project_id: str, session: SessionDep, actor: ActorDep,
         mime_type=file.content_type or "",
         size_bytes=len(payload),
         storage_path=str(path.relative_to(settings.data_dir)),
-        processing_status=ProcessingStatus.processing,
+        processing_status=ProcessingStatus.extracting,
     )
     session.add(document)
     session.flush()
 
     try:
-        document.extracted_text = extract_text(path)
-        document.processing_status = ProcessingStatus.completed
+        extracted = extract_text(path, ext)
+        document.extracted_text = extracted.text
+        document.processing_status = ProcessingStatus.extracted
     except Exception as exc:  # noqa: BLE001 - surface the reason, keep the upload
         document.processing_status = ProcessingStatus.failed
         document.processing_error = f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -111,7 +112,7 @@ async def extract_requirements(project_id: str, body: ExtractIn, session: Sessio
     require_project(session, project_id)
     document = require_in_project(session, RequirementDocument, body.document_id,
                                   project_id, "Document")
-    if document.processing_status is not ProcessingStatus.completed:
+    if document.processing_status is not ProcessingStatus.extracted:
         raise Conflict(
             "This document has no extracted text yet "
             f"(status: {document.processing_status})."

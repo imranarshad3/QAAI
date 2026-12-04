@@ -245,7 +245,7 @@ function Documents({
                       <td>
                         <button
                           className="btn-sm"
-                          disabled={extract.pending || doc.processing_status !== "completed"}
+                          disabled={extract.pending || doc.processing_status !== "extracted"}
                           onClick={() =>
                             extract.run(doc.id).then((payload) => {
                               if (payload) {
