@@ -191,28 +191,40 @@ async def fetch_pagespeed(url: str, api_key: str, strategy: str,
     a null there used to raise AttributeError out of this function, abort the
     whole sync, and roll back every page already checked (the request session
     rolls back on any error). Any such shape now degrades to an error string.
+
+    PSI calls routinely take 30-60s (Google runs Lighthouse), so they get a
+    longer per-request timeout than the shared client's 30s default, plus one
+    retry on timeout. A timeout still degrades to an error string, never a 500.
     """
-    try:
-        resp = await client.get(PSI_URL, params={
-            "url": url, "strategy": strategy, "key": api_key,
-            "category": "performance",
-        })
-        resp.raise_for_status()
-        result = _as_dict(resp.json())
-        lighthouse = _as_dict(result.get("lighthouseResult"))
-        categories = _as_dict(lighthouse.get("categories"))
-        audits = _as_dict(lighthouse.get("audits"))
-        perf = _as_dict(categories.get("performance")).get("score")
-        return {
-            "score": round(perf * 100, 1) if isinstance(perf, (int, float)) else None,
-            "lcp_ms": _audit_value(audits, "largest-contentful-paint"),
-            "cls": _audit_value(audits, "cumulative-layout-shift"),
-            "inp_ms": _audit_value(audits, "interaction-to-next-paint"),
-            "error": "",
-        }
-    except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
-        return {"score": None, "lcp_ms": None, "cls": None, "inp_ms": None,
-                "error": f"PageSpeed {strategy} failed: {type(exc).__name__}"}
+    last_exc: Exception | None = None
+    for _attempt in range(2):
+        try:
+            resp = await client.get(PSI_URL, params={
+                "url": url, "strategy": strategy, "key": api_key,
+                "category": "performance",
+            }, timeout=120.0)
+            resp.raise_for_status()
+            result = _as_dict(resp.json())
+            lighthouse = _as_dict(result.get("lighthouseResult"))
+            categories = _as_dict(lighthouse.get("categories"))
+            audits = _as_dict(lighthouse.get("audits"))
+            perf = _as_dict(categories.get("performance")).get("score")
+            return {
+                "score": round(perf * 100, 1) if isinstance(perf, (int, float)) else None,
+                "lcp_ms": _audit_value(audits, "largest-contentful-paint"),
+                "cls": _audit_value(audits, "cumulative-layout-shift"),
+                "inp_ms": _audit_value(audits, "interaction-to-next-paint"),
+                "error": "",
+            }
+        except httpx.TimeoutException as exc:
+            last_exc = exc
+            continue
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
+            return {"score": None, "lcp_ms": None, "cls": None, "inp_ms": None,
+                    "error": f"PageSpeed {strategy} failed: {type(exc).__name__}"}
+    err_name = type(last_exc).__name__ if last_exc else "Timeout"
+    return {"score": None, "lcp_ms": None, "cls": None, "inp_ms": None,
+            "error": f"PageSpeed {strategy} failed: {err_name}"}
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
