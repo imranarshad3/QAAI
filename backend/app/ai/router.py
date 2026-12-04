@@ -182,6 +182,27 @@ async def list_models(provider: str) -> list[str]:
     return await adapter.list_models()
 
 
+async def _auto_select_model(adapter: AIProvider, name: str) -> str | None:
+    """Pick the first live model when no model was chosen for a provider.
+
+    Routes are re-seeded with an empty model after every server restart (the
+    database is ephemeral), so a configured provider would otherwise refuse
+    every call until someone re-picks a model by hand. The choice comes from
+    the provider's own live model list, never from a hardcoded id. Returns
+    None when the list cannot be fetched or is empty; the caller then keeps
+    the existing 'no model selected' path.
+    """
+    try:
+        models = await adapter.list_models()
+    except Exception as exc:  # noqa: BLE001 - any list failure means no auto-select
+        log.warning("ai auto-select: could not list %s models: %s", name, exc)
+        return None
+    if not models:
+        log.warning("ai auto-select: %s returned no models", name)
+        return None
+    return models[0]
+
+
 @dataclass(slots=True)
 class CallOutcome:
     response: AIResponse
@@ -223,6 +244,12 @@ async def call_with_routing(
             continue
 
         model = route.model if index == 0 else route.fallback_models.get(name, "")
+        if not model:
+            # No model was ever picked (the usual state after a restart, when
+            # routes are re-seeded with an empty model): auto-select the first
+            # model from this configured provider's live list instead of
+            # failing. A list failure or an empty list keeps the old error.
+            model = await _auto_select_model(adapter, name) or ""
         if not model:
             last_error = AIError(
                 AIErrorCode.not_configured,

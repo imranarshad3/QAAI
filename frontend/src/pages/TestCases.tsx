@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, ApiError } from "../lib/api";
 import { useAction, useAsync } from "../lib/hooks";
-import type { Requirement, TestCase, TestSuite } from "../lib/types";
+import type { ProviderSettings, Requirement, TestCase, TestSuite } from "../lib/types";
 import { ProjectGate } from "../components/ProjectGate";
 import {
   Badge,
@@ -191,6 +191,16 @@ function GenerateCases({
       ),
     [projectId],
   );
+  // The old static warning showed even when keys were configured, which
+  // misled users into thinking generation could not work. Ask the server
+  // which providers are actually configured and warn only when none are.
+  const providers = useAsync(
+    (signal) => api.get<ProviderSettings>("/settings/ai-providers", undefined, signal),
+    [],
+  );
+  const configured = (providers.data?.providers ?? [])
+    .filter((p) => p.key_present)
+    .map((p) => p.provider);
   const [picked, setPicked] = useState<string[]>([]);
   const [maxCases, setMaxCases] = useState("12");
   const [notes, setNotes] = useState("");
@@ -267,10 +277,19 @@ function GenerateCases({
     >
       <div className="col">
         {generate.error && <ErrorNote error={generate.error} />}
-        <Note>
-          Generation needs an AI provider key in the server environment. Without one, write cases by
-          hand — every manual feature keeps working.
-        </Note>
+        {!providers.loading &&
+          (configured.length > 0 ? (
+            <Note tone="info">
+              AI generation is ready — configured provider{configured.length > 1 ? "s" : ""}:{" "}
+              {configured.join(", ")}. The first available model is used when no model is
+              selected under AI Providers.
+            </Note>
+          ) : (
+            <Note>
+              Generation needs an AI provider key in the server environment. Without one, write
+              cases by hand — every manual feature keeps working.
+            </Note>
+          ))}
         <Loadable
           state={reqs}
           empty={
