@@ -453,6 +453,153 @@ class Report(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class SeoConnection(SQLModel, table=True):
+    """One row per project per SEO source. Config only — never a secret.
+
+    The PageSpeed key, GSC OAuth token and GA4 credential live in environment
+    variables only (see config.py); this table stores ids and status.
+    """
+
+    __tablename__ = "seo_connection"
+    __table_args__ = (UniqueConstraint("project_id", "source", name="uq_seo_conn_source"),)
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    source: str = Field(max_length=40)  # pagespeed | gsc | ga4 | self_crawl
+    site_url: str = ""
+    property_id: str = ""  # GA4 property id / GSC property, an id not a key
+    status: str = "not_connected"  # not_connected | connected | error
+    last_sync_at: datetime | None = None
+    last_error: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class SeoSnapshot(SQLModel, table=True):
+    """One row per SEO check run."""
+
+    __tablename__ = "seo_snapshot"
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    environment_id: str | None = Field(default=None, foreign_key="environment.id")
+    source: str = "self_crawl"  # self_crawl | pagespeed | gsc | all
+    captured_at: datetime = Field(default_factory=utcnow)
+    pages_checked: int = 0
+    pages_with_issues: int = 0
+    avg_mobile_score: float | None = None
+    avg_desktop_score: float | None = None
+    notes: str = ""
+
+
+class SeoPageCheck(SQLModel, table=True):
+    """One row per page per snapshot. Issues are a JSON list of
+    {code, severity, message} — e.g. title_missing, meta_too_long, no_h1."""
+
+    __tablename__ = "seo_page_check"
+    id: str = Field(default_factory=new_id, primary_key=True)
+    snapshot_id: str = Field(foreign_key="seo_snapshot.id", index=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    url: str
+    status_code: int | None = None
+    title: str = ""
+    title_length: int = 0
+    meta_description: str = ""
+    meta_length: int = 0
+    canonical: str = ""
+    has_og: bool = False
+    h1_count: int = 0
+    h1_text: str = ""
+    images_total: int = 0
+    images_missing_alt: int = 0
+    load_ms: int = 0
+    mobile_score: float | None = None
+    desktop_score: float | None = None
+    lcp_ms: float | None = None
+    # Named cls_score, not cls: a field called `cls` collides with
+    # SQLModel's constructor argument.
+    cls_score: float | None = None
+    inp_ms: float | None = None
+    issues: list[dict[str, Any]] = _json()
+
+
+class SeoMetricDaily(SQLModel, table=True):
+    """One row per day per source — the time series the charts read.
+    A day with no data simply has no row; charts never interpolate."""
+
+    __tablename__ = "seo_metric_daily"
+    __table_args__ = (
+        UniqueConstraint("project_id", "date", "source", name="uq_seo_metric_day"),
+    )
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    date: str = Field(index=True)  # YYYY-MM-DD, UTC
+    source: str = Field(max_length=40)  # gsc | ga4 | pagespeed
+    clicks: int | None = None
+    impressions: int | None = None
+    ctr: float | None = None
+    avg_position: float | None = None
+    sessions: int | None = None
+    users: int | None = None
+    indexed_pages: int | None = None
+
+
+class FunnelDefinition(SQLModel, table=True):
+    """A user-defined funnel. Steps are JSON so any number of steps and any
+    paths are possible; nothing about a shop's real paths is hardcoded."""
+
+    __tablename__ = "funnel_definition"
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    environment_id: str | None = Field(default=None, foreign_key="environment.id")
+    name: str = Field(max_length=200)
+    # [{step_no, label, page_path, match_type}] match_type: exact|prefix|contains
+    steps: list[dict[str, Any]] = _json()
+    is_default: bool = False
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class FunnelStepDaily(SQLModel, table=True):
+    """One row per funnel, per step, per day. Populated by the GA4 sync
+    (Step 2); until then the funnel page shows 'No GA4 data yet'."""
+
+    __tablename__ = "funnel_step_daily"
+    __table_args__ = (
+        UniqueConstraint("funnel_id", "date", "step_no", name="uq_funnel_step_day"),
+    )
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    funnel_id: str = Field(foreign_key="funnel_definition.id", index=True)
+    date: str = Field(index=True)  # YYYY-MM-DD, UTC
+    step_no: int = 0
+    step_label: str = ""
+    page_path: str = ""
+    users: int = 0
+    sessions: int = 0
+    conversion_from_previous: float | None = None
+    drop_off_count: int = 0
+    drop_off_rate: float | None = None
+
+
+class PageExitDaily(SQLModel, table=True):
+    """One row per page, per day — the 'where customers leave' table.
+    Aggregate counts only: no IP, client id, user id or query strings."""
+
+    __tablename__ = "page_exit_daily"
+    __table_args__ = (
+        UniqueConstraint("project_id", "date", "page_path", name="uq_page_exit_day"),
+    )
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="project.id", index=True)
+    date: str = Field(index=True)  # YYYY-MM-DD, UTC
+    page_path: str = Field(index=True)
+    page_title: str = ""
+    sessions: int = 0
+    exits: int = 0
+    exit_rate: float | None = None
+    bounce_rate: float | None = None
+    avg_time_on_page_seconds: float | None = None
+
+
 class WorkspaceSetting(SQLModel, table=True):
     """Single-row-per-key store for Settings screen preferences."""
 

@@ -321,21 +321,101 @@ export function StackBar({ parts }: { parts: Array<{ value: number; tone: string
   );
 }
 
-/** Day-by-day pass/fail bars. Drawn from real result counts, nothing synthetic. */
+/** Day-by-day bars. Drawn from real counts, nothing synthetic.
+ *  Default mode stacks passed/failed/blocked per day (test runs). Pass `bars`
+ *  to draw one grouped bar per named numeric field instead (e.g. SEO clicks
+ *  and sessions) — the same SVG, no new chart library. */
 export function TrendChart({
   days,
+  bars,
+  emptyTitle = "No run history yet",
+  emptyBody = "Charts appear once test runs have produced results. Nothing here is sample data.",
 }: {
-  days: Array<{ date: string; passed: number; failed: number; blocked?: number }>;
+  days: Array<{
+    date: string;
+    passed?: number;
+    failed?: number;
+    blocked?: number;
+    [key: string]: number | string | null | undefined;
+  }>;
+  bars?: Array<{ key: string; label: string; color: string }>;
+  emptyTitle?: string;
+  emptyBody?: string;
 }) {
   if (days.length === 0) {
+    return <EmptyState title={emptyTitle} body={emptyBody} />;
+  }
+  if (bars) {
+    const max = Math.max(
+      ...days.flatMap((d) => bars.map((b) => Number(d[b.key] ?? 0))),
+      1,
+    );
+    const slot = bars.length * 16 + 10;
+    const width = Math.max(days.length * slot, 240);
+    const height = 120;
     return (
-      <EmptyState
-        title="No run history yet"
-        body="Charts appear once test runs have produced results. Nothing here is sample data."
-      />
+      <figure style={{ margin: 0 }}>
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          width="100%"
+          height={height}
+          role="img"
+          aria-label={`Daily values for the last ${days.length} days`}
+        >
+          {days.map((day, i) => {
+            const x0 = i * slot + 6;
+            return (
+              <g key={day.date}>
+                {bars.map((bar, j) => {
+                  const v = Number(day[bar.key] ?? 0);
+                  const h = ((height - 30) * v) / max;
+                  return (
+                    <rect
+                      key={bar.key}
+                      x={x0 + j * 16}
+                      y={height - 18 - h}
+                      width={12}
+                      height={h}
+                      fill={bar.color}
+                      rx={2}
+                    >
+                      <title>{`${day.date}: ${bar.label} ${v}`}</title>
+                    </rect>
+                  );
+                })}
+                {i % Math.ceil(days.length / 8) === 0 && (
+                  <text x={x0} y={height - 4} fontSize="9" fill="var(--text-faint)">
+                    {day.date.slice(5)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+        <figcaption className="small muted row-wrap" style={{ gap: 12 }}>
+          {bars.map((bar) => (
+            <span key={bar.key}>
+              <span
+                style={{
+                  display: "inline-block",
+                  width: 10,
+                  height: 10,
+                  background: bar.color,
+                  borderRadius: 2,
+                  marginRight: 4,
+                }}
+              />
+              {bar.label}
+            </span>
+          ))}
+        </figcaption>
+      </figure>
     );
   }
-  const max = Math.max(...days.map((d) => d.passed + d.failed + (d.blocked ?? 0)), 1);
+  const max = Math.max(
+    ...days.map((d) => (d.passed ?? 0) + (d.failed ?? 0) + (d.blocked ?? 0)),
+    1,
+  );
   const width = Math.max(days.length * 26, 240);
   const height = 120;
   return (
@@ -348,25 +428,27 @@ export function TrendChart({
         aria-label={`Results per day for the last ${days.length} days`}
       >
         {days.map((day, i) => {
-          const total = day.passed + day.failed + (day.blocked ?? 0);
+          const passed = day.passed ?? 0;
+          const failed = day.failed ?? 0;
+          const total = passed + failed + (day.blocked ?? 0);
           const x = i * 26 + 6;
           let y = height - 18;
-          const bars: ReactNode[] = [];
+          const barsEls: ReactNode[] = [];
           const segments = [
-            { v: day.passed, c: "var(--pass)" },
-            { v: day.failed, c: "var(--fail)" },
+            { v: passed, c: "var(--pass)" },
+            { v: failed, c: "var(--fail)" },
             { v: day.blocked ?? 0, c: "var(--warn)" },
           ];
           for (const segment of segments) {
             if (segment.v <= 0) continue;
             const h = ((height - 30) * segment.v) / max;
             y -= h;
-            bars.push(<rect key={segment.c} x={x} y={y} width={14} height={h} fill={segment.c} rx={2} />);
+            barsEls.push(<rect key={segment.c} x={x} y={y} width={14} height={h} fill={segment.c} rx={2} />);
           }
           return (
             <g key={day.date}>
-              {bars}
-              <title>{`${day.date}: ${total} results (${day.passed} passed, ${day.failed} failed)`}</title>
+              {barsEls}
+              <title>{`${day.date}: ${total} results (${passed} passed, ${failed} failed)`}</title>
               {i % Math.ceil(days.length / 8) === 0 && (
                 <text x={x} y={height - 4} fontSize="9" fill="var(--text-faint)">
                   {day.date.slice(5)}

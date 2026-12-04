@@ -315,3 +315,40 @@ class ProviderConfigIn(Body):
 
 class SettingIn(Body):
     value: dict[str, Any]
+
+
+# --- seo ------------------------------------------------------------------
+
+class SeoConnectIn(Body):
+    """Connection config only. A key is never accepted here: PSI/GSC/GA4 keys
+    live in the server environment, never in the UI or the database."""
+
+    source: Literal["pagespeed", "gsc", "ga4", "self_crawl"]
+    site_url: str = Field(default="", max_length=2000)
+    property_id: str = Field(default="", max_length=200)
+
+
+class SeoSyncIn(Body):
+    urls: list[str] = Field(default_factory=list, max_length=10)
+    environment_id: str | None = None
+
+
+# --- funnel ---------------------------------------------------------------
+
+class FunnelStepIn(Body):
+    label: str = Field(min_length=1, max_length=200)
+    page_path: str = Field(min_length=1, max_length=500)
+    match_type: Literal["exact", "prefix", "contains"] = "exact"
+
+
+class FunnelIn(Body):
+    name: str = Field(min_length=1, max_length=200)
+    environment_id: str | None = None
+    steps: list[FunnelStepIn] = Field(min_length=1, max_length=20)
+    is_default: bool = False
+
+
+class FunnelPatch(Body):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    steps: list[FunnelStepIn] | None = Field(default=None, min_length=1, max_length=20)
+    is_default: bool | None = None

@@ -10,6 +10,8 @@ import { Findings } from "./pages/Findings";
 import { Reports } from "./pages/Reports";
 import { Providers } from "./pages/Providers";
 import { Environments } from "./pages/Environments";
+import { Seo } from "./pages/Seo";
+import { Funnel } from "./pages/Funnel";
 import { Settings } from "./pages/Settings";
 import { useEffect } from "react";
 import { ErrorNote } from "./components/ui";
@@ -21,6 +23,8 @@ const NAV = [
   { to: "/test-cases", label: "Test Cases", scoped: true },
   { to: "/runs", label: "Test Runs", scoped: true },
   { to: "/findings", label: "Findings", scoped: true },
+  { to: "/seo", label: "SEO", scoped: true },
+  { to: "/funnel", label: "Funnel", scoped: true },
   { to: "/reports", label: "Reports", scoped: true },
   { to: "/providers", label: "AI Providers", scoped: false },
   { to: "/environments", label: "Environments", scoped: true },
@@ -146,6 +150,8 @@ export function App() {
                 <Route path="/runs" element={<TestRuns />} />
                 <Route path="/runs/:runId" element={<TestRuns />} />
                 <Route path="/findings" element={<Findings />} />
+                <Route path="/seo" element={<Seo />} />
+                <Route path="/funnel" element={<Funnel />} />
                 <Route path="/reports" element={<Reports />} />
                 <Route path="/providers" element={<Providers />} />
                 <Route path="/environments" element={<Environments />} />

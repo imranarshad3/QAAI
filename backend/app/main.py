@@ -19,10 +19,12 @@ from app.ai.router import seed_routes
 from app.api.routers import (
     artifacts,
     findings,
+    funnel,
     projects,
     reports,
     requirements,
     runs,
+    seo,
     test_cases,
     visual,
 )
@@ -96,7 +98,7 @@ def create_app() -> FastAPI:
     register_error_handlers(app)
 
     for module in (projects, requirements, test_cases, runs, findings, visual, reports,
-                   settings_router, artifacts):
+                   settings_router, artifacts, seo, funnel):
         app.include_router(module.router, prefix=API_PREFIX)
 
     @app.get("/health", tags=["meta"])

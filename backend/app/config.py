@@ -85,6 +85,12 @@ class Settings(BaseSettings):
         value = os.environ.get(env_name) or None
         return value
 
+    @property
+    def psi_api_key(self) -> str | None:
+        """PageSpeed Insights API key. Env only, never persisted or logged.
+        None means SEO sync runs the self-crawl checks without PageSpeed."""
+        return os.environ.get("PSI_API_KEY") or None
+
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.artifacts_dir, self.uploads_dir):
             d.mkdir(parents=True, exist_ok=True)

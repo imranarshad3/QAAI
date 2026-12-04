@@ -52,6 +52,9 @@ class PageRecord:
     inventory: dict[str, Any] = field(default_factory=dict)
     risky_controls: list[dict[str, str]] = field(default_factory=list)
     load_ms: int = 0
+    # SEO facts from _INSPECT_JS (meta_description, canonical, og_title,
+    # h1_texts, images_missing_alt_count). Empty until the page is visited.
+    seo: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -72,6 +75,11 @@ class ExplorationOutput:
             "forms_found": sum(p.inventory.get("counts", {}).get("forms", 0) for p in visited),
             "inputs_found": sum(p.inventory.get("counts", {}).get("inputs", 0) for p in visited),
             "risky_controls": sum(len(p.risky_controls) for p in visited),
+            "pages_with_seo_issues": sum(
+                1 for p in visited
+                if not p.seo.get("meta_description") or not p.title
+                or not p.seo.get("h1_texts")
+                or p.seo.get("images_missing_alt_count", 0) > 0),
             "stop_reason": self.stop_reason,
         }
 
@@ -216,6 +224,13 @@ async def _visit(session: BrowserSession, url: str, depth: int, *,
     await session.stabilize(freeze_animations=capture_screenshots)
     record.inventory = await session.inspect_page()
     record.title = str(record.inventory.get("title") or "")
+    record.seo = {
+        "meta_description": record.inventory.get("meta_description", ""),
+        "canonical": record.inventory.get("canonical", ""),
+        "og_title": record.inventory.get("og_title", ""),
+        "h1_texts": record.inventory.get("h1_texts", []),
+        "images_missing_alt_count": record.inventory.get("images_missing_alt_count", 0),
+    }
     record.risky_controls = _risky_controls(record.inventory)
     record.load_ms = int((time.monotonic() - started) * 1000)
     if capture_screenshots:

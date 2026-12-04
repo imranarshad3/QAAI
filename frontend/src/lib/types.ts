@@ -409,6 +409,148 @@ export interface AgentInfo {
   [key: string]: unknown;
 }
 
+export interface SeoConnection {
+  source: string;
+  status: string;
+  site_url: string;
+  property_id: string;
+  last_sync_at: string | null;
+  last_error: string;
+}
+
+export interface SeoStatus {
+  psi_configured: boolean;
+  ga4_configured: boolean;
+  connections: SeoConnection[];
+}
+
+export interface SeoIssue {
+  code: string;
+  severity: string;
+  message: string;
+}
+
+export interface SeoPageCheck {
+  id: string;
+  snapshot_id: string;
+  project_id: string;
+  url: string;
+  status_code: number | null;
+  title: string;
+  title_length: number;
+  meta_description: string;
+  meta_length: number;
+  canonical: string;
+  has_og: boolean;
+  h1_count: number;
+  h1_text: string;
+  images_total: number;
+  images_missing_alt: number;
+  load_ms: number;
+  mobile_score: number | null;
+  desktop_score: number | null;
+  lcp_ms: number | null;
+  cls_score: number | null;
+  inp_ms: number | null;
+  issues: SeoIssue[];
+}
+
+export interface SeoSnapshot {
+  id: string;
+  project_id: string;
+  environment_id: string | null;
+  source: string;
+  captured_at: string;
+  pages_checked: number;
+  pages_with_issues: number;
+  avg_mobile_score: number | null;
+  avg_desktop_score: number | null;
+  notes: string;
+}
+
+export interface SeoSummary {
+  latest_snapshot: SeoSnapshot | null;
+  days: number;
+  clicks: number;
+  impressions: number;
+  ctr: number | null;
+  avg_position: number | null;
+  sessions: number;
+  avg_mobile_score: number | null;
+  avg_desktop_score: number | null;
+  pages_checked: number;
+  pages_with_issues: number;
+  issues_total: number;
+  gsc_connected: boolean;
+}
+
+export interface SeoTrendDay {
+  date: string;
+  clicks: number;
+  impressions: number;
+  sessions: number;
+  users: number;
+  avg_position: number | null;
+  mobile_score?: number | null;
+  desktop_score?: number | null;
+  [key: string]: number | string | null | undefined;
+}
+
+export interface SeoIssueGroup {
+  code: string;
+  count: number;
+  severity: string;
+  message: string;
+  example_pages: string[];
+}
+
+export interface FunnelStep {
+  step_no: number;
+  label: string;
+  page_path: string;
+  match_type: string;
+}
+
+export interface FunnelDefinition {
+  id: string;
+  project_id: string;
+  environment_id: string | null;
+  name: string;
+  steps: FunnelStep[];
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FunnelStepSummary {
+  step_no: number;
+  step_label: string;
+  page_path: string;
+  users: number;
+  sessions: number;
+  drop_off_count: number;
+  conversion_from_previous: number | null;
+  drop_off_rate: number | null;
+}
+
+export interface FunnelSummary {
+  funnel: FunnelDefinition;
+  days: number;
+  steps: FunnelStepSummary[];
+  biggest_drop?: FunnelStepSummary | null;
+  ga4_connected: boolean;
+  message?: string;
+}
+
+export interface ExitPage {
+  page_path: string;
+  page_title: string;
+  sessions: number;
+  exits: number;
+  exit_rate: number | null;
+  bounce_rate: number | null;
+}
+
 export interface FixPrompts {
   source: string;
   note?: string;

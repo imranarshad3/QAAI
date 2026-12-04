@@ -614,6 +614,18 @@ _INSPECT_JS = """
       altEmpty: el.getAttribute('alt') === '',
       decorative: el.getAttribute('role') === 'presentation',
     })),
+    // SEO fields (Step 0): same page, same evaluate call, no extra navigation.
+    meta_description: (
+      document.querySelector('meta[name="description"]')?.getAttribute('content') || ''
+    ).slice(0, 500),
+    canonical: (
+      document.querySelector('link[rel="canonical"]')?.getAttribute('href') || ''
+    ),
+    og_title: (
+      document.querySelector('meta[property="og:title"]')?.getAttribute('content') || ''
+    ).slice(0, 300),
+    h1_texts: take(document.querySelectorAll('h1'), 10, (el) => text(el)),
+    images_missing_alt_count: document.querySelectorAll('img:not([alt])').length,
     dynamicRegions: take(
       document.querySelectorAll('canvas,video,iframe,[aria-live],svg[role="img"]'),
       30, (el) => el.tagName.toLowerCase()
