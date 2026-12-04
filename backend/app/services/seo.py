@@ -8,6 +8,7 @@ checks and reports that PageSpeed was skipped.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl
 import time
@@ -183,31 +184,45 @@ async def fetch_page_seo(url: str, client: httpx.AsyncClient) -> dict[str, Any]:
 
 async def fetch_pagespeed(url: str, api_key: str, strategy: str,
                           client: httpx.AsyncClient) -> dict[str, Any]:
-    """One PageSpeed Insights call. Returns scores/vitals, or an error string."""
+    """One PageSpeed Insights call. Returns scores/vitals, or an error string.
+
+    Never raises for a bad PSI payload: the API sometimes returns null where
+    a dict is expected (lighthouseResult / categories / an audit entry), and
+    a null there used to raise AttributeError out of this function, abort the
+    whole sync, and roll back every page already checked (the request session
+    rolls back on any error). Any such shape now degrades to an error string.
+    """
     try:
         resp = await client.get(PSI_URL, params={
             "url": url, "strategy": strategy, "key": api_key,
             "category": "performance",
         })
         resp.raise_for_status()
-        result = resp.json().get("lighthouseResult", {})
-        categories = result.get("categories", {})
-        audits = result.get("audits", {})
-        perf = categories.get("performance", {}).get("score")
+        result = _as_dict(resp.json())
+        lighthouse = _as_dict(result.get("lighthouseResult"))
+        categories = _as_dict(lighthouse.get("categories"))
+        audits = _as_dict(lighthouse.get("audits"))
+        perf = _as_dict(categories.get("performance")).get("score")
         return {
-            "score": round(perf * 100, 1) if perf is not None else None,
+            "score": round(perf * 100, 1) if isinstance(perf, (int, float)) else None,
             "lcp_ms": _audit_value(audits, "largest-contentful-paint"),
             "cls": _audit_value(audits, "cumulative-layout-shift"),
             "inp_ms": _audit_value(audits, "interaction-to-next-paint"),
             "error": "",
         }
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
         return {"score": None, "lcp_ms": None, "cls": None, "inp_ms": None,
                 "error": f"PageSpeed {strategy} failed: {type(exc).__name__}"}
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    """PSI payloads sometimes carry null where a dict is expected."""
+    return value if isinstance(value, dict) else {}
+
+
 def _audit_value(audits: dict[str, Any], key: str) -> float | None:
-    value = audits.get(key, {}).get("numericValue")
+    entry = audits.get(key)
+    value = entry.get("numericValue") if isinstance(entry, dict) else None
     return float(value) if isinstance(value, (int, float)) else None
 
 
@@ -231,16 +246,58 @@ def _touch_connection(session: Session, project_id: str, source: str,
     conn.updated_at = utcnow()
 
 
+async def _check_page(url: str, client: httpx.AsyncClient,
+                      psi_api_key: str | None) -> tuple[dict[str, Any], float | None,
+                                                       float | None, list[dict[str, str]],
+                                                       list[str]]:
+    """Self-crawl one page plus PageSpeed (mobile + desktop concurrently).
+
+    Never raises for a bad page or a bad PSI payload: failures come back as
+    issues / error strings (see fetch_page_seo and fetch_pagespeed).
+    Returns (page, mobile_score, desktop_score, issues, psi_errors).
+    """
+    page = await fetch_page_seo(url, client)
+    mobile_score = desktop_score = None
+    psi_errors: list[str] = []
+    if psi_api_key:
+        # Concurrent, not sequential: a PSI call can take ~30s (Google runs
+        # Lighthouse), so sequential mobile+desktop was up to 60s per page.
+        mobile, desktop = await asyncio.gather(
+            fetch_pagespeed(url, psi_api_key, "mobile", client),
+            fetch_pagespeed(url, psi_api_key, "desktop", client),
+        )
+        mobile_score, desktop_score = mobile["score"], desktop["score"]
+        for result in (mobile, desktop):
+            if result["error"]:
+                psi_errors.append(result["error"])
+        page["lcp_ms"] = mobile.get("lcp_ms")
+        page["cls"] = mobile.get("cls")
+        page["inp_ms"] = mobile.get("inp_ms")
+    issues = list(page["issues"])
+    if psi_api_key and mobile_score is not None and mobile_score < 50:
+        issues.append({"code": "pagespeed_mobile_low", "severity": "major",
+                       "message": f"Mobile PageSpeed is {mobile_score} (under 50)."})
+    return page, mobile_score, desktop_score, issues, psi_errors
+
+
 async def run_seo_sync(session: Session, project_id: str, urls: list[str],
                        psi_api_key: str | None = None,
                        environment_id: str | None = None) -> SeoSnapshot:
-    """Run one SEO sync: self-crawl every URL, PageSpeed when a key exists."""
+    """Run one SEO sync: self-crawl every URL, PageSpeed when a key exists.
+
+    Durability: the snapshot is committed before any slow call, and each
+    finished page is committed as it completes. The request session rolls
+    back on any error, so without this a single bad page (or a slow PSI
+    call that fails) used to discard the whole sync — snapshot included —
+    and the caller got a 500 with nothing saved.
+    """
     snapshot = SeoSnapshot(
         project_id=project_id, environment_id=environment_id,
         source="pagespeed" if psi_api_key else "self_crawl",
     )
     session.add(snapshot)
     session.flush()
+    session.commit()  # snapshot exists even if the sync dies below
     mobile_scores: list[float] = []
     desktop_scores: list[float] = []
     psi_errors: list[str] = []
@@ -261,43 +318,42 @@ async def run_seo_sync(session: Session, project_id: str, urls: list[str],
                                  verify=ssl.create_default_context(),
                                  headers={"User-Agent": "VerityQA/0.1"}) as client:
         for url in urls[:MAX_PAGES_PER_SYNC]:
-            page = await fetch_page_seo(url, client)
-            mobile_score = desktop_score = None
-            if psi_api_key:
-                mobile = await fetch_pagespeed(url, psi_api_key, "mobile", client)
-                desktop = await fetch_pagespeed(url, psi_api_key, "desktop", client)
-                mobile_score, desktop_score = mobile["score"], desktop["score"]
-                for result in (mobile, desktop):
-                    if result["error"]:
-                        psi_errors.append(result["error"])
+            try:
+                page, mobile_score, desktop_score, issues, page_psi_errors = (
+                    await _check_page(url, client, psi_api_key))
+                psi_errors.extend(page_psi_errors)
                 if mobile_score is not None:
                     mobile_scores.append(mobile_score)
                 if desktop_score is not None:
                     desktop_scores.append(desktop_score)
-                page.setdefault("lcp_ms", mobile.get("lcp_ms"))
-                page.setdefault("cls", mobile.get("cls"))
-                page.setdefault("inp_ms", mobile.get("inp_ms"))
-            issues = list(page["issues"])
-            if psi_api_key and mobile_score is not None and mobile_score < 50:
-                issues.append({"code": "pagespeed_mobile_low", "severity": "major",
-                               "message": f"Mobile PageSpeed is {mobile_score} (under 50)."})
-            session.add(SeoPageCheck(
-                snapshot_id=snapshot.id, project_id=project_id, url=url,
-                status_code=page["status_code"], title=page["title"],
-                title_length=len(page["title"]),
-                meta_description=page["meta_description"],
-                meta_length=len(page["meta_description"]),
-                canonical=page["canonical"], has_og=page["has_og"],
-                h1_count=page["h1_count"], h1_text=page["h1_text"],
-                images_total=page["images_total"],
-                images_missing_alt=page["images_missing_alt"],
-                load_ms=page["load_ms"], mobile_score=mobile_score,
-                desktop_score=desktop_score, lcp_ms=page.get("lcp_ms"),
-                cls_score=page.get("cls"), inp_ms=page.get("inp_ms"), issues=issues,
-            ))
-            snapshot.pages_checked += 1
-            if issues:
+                session.add(SeoPageCheck(
+                    snapshot_id=snapshot.id, project_id=project_id, url=url,
+                    status_code=page["status_code"], title=page["title"],
+                    title_length=len(page["title"]),
+                    meta_description=page["meta_description"],
+                    meta_length=len(page["meta_description"]),
+                    canonical=page["canonical"], has_og=page["has_og"],
+                    h1_count=page["h1_count"], h1_text=page["h1_text"],
+                    images_total=page["images_total"],
+                    images_missing_alt=page["images_missing_alt"],
+                    load_ms=page["load_ms"], mobile_score=mobile_score,
+                    desktop_score=desktop_score, lcp_ms=page.get("lcp_ms"),
+                    cls_score=page.get("cls"), inp_ms=page.get("inp_ms"), issues=issues,
+                ))
+                snapshot.pages_checked += 1
+                if issues:
+                    snapshot.pages_with_issues += 1
+            except Exception as exc:
+                # One page failing in a way the checks above did not expect
+                # must not lose the pages already saved, nor abort the rest.
+                session.rollback()
+                session.add(SeoPageCheck(
+                    snapshot_id=snapshot.id, project_id=project_id, url=url,
+                    issues=[{"code": "page_check_failed", "severity": "major",
+                             "message": f"Page check failed ({type(exc).__name__})."}]))
+                snapshot.pages_checked += 1
                 snapshot.pages_with_issues += 1
+            session.commit()
     snapshot.avg_mobile_score = (
         round(sum(mobile_scores) / len(mobile_scores), 1) if mobile_scores else None)
     snapshot.avg_desktop_score = (
@@ -312,5 +368,5 @@ async def run_seo_sync(session: Session, project_id: str, urls: list[str],
         _touch_connection(session, project_id, "pagespeed",
                           "error" if psi_errors else "connected",
                           snapshot.notes if psi_errors else "")
-    session.flush()
+    session.commit()
     return snapshot

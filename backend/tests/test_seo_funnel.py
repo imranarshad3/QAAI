@@ -8,6 +8,8 @@ test server itself cannot reach, so it exercises the unreachable-page path.
 
 from __future__ import annotations
 
+import httpx
+
 from app.browser.executor import _INSPECT_JS
 from app.services.seo import parse_seo_html, seo_checks
 
@@ -189,3 +191,154 @@ def test_funnel_requires_at_least_one_step(client):
     r = client.post(f"/api/v1/projects/{project_id}/funnels",
                     json={"name": "Empty", "steps": []})
     assert r.status_code == 422
+
+
+# --- regression: SEO sync must not 500 on a bad PSI payload -------------
+
+NULL_PSI_PAYLOADS = [
+    ({"lighthouseResult": None}, None),
+    ({"lighthouseResult": {"categories": None, "audits": {}}}, None),
+    ({"lighthouseResult": {"categories": {"performance": None}, "audits": {}}}, None),
+    ({"lighthouseResult": {"categories": {"performance": {"score": 0.77}},
+                           "audits": {"largest-contentful-paint": None}}}, 77.0),
+    ({"lighthouseResult": {"categories": {"performance": {"score": 0.5}},
+                           "audits": None}}, 50.0),
+    (["not", "a", "dict"], None),
+]
+
+
+async def test_fetch_pagespeed_degrades_on_null_psi_payloads():
+    """Regression: PSI sometimes returns null where a dict is expected.
+    That used to raise AttributeError out of fetch_pagespeed, abort the
+    sync, and roll back every page already checked (live: 500 after ~30s,
+    the time Google takes to run Lighthouse, with nothing saved)."""
+    from app.services.seo import fetch_pagespeed
+
+    for payload, expected_score in NULL_PSI_PAYLOADS:
+        def handler(request, payload=payload):
+            return httpx.Response(200, json=payload)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await fetch_pagespeed(
+                "https://www.littlelove.site/", "dummy-key", "mobile", client)
+        # The null parts degrade; any score that is actually present survives.
+        assert result["score"] == expected_score
+        assert result["error"] == ""  # degraded, no invented score, no raise
+
+
+class _FakeSeoResponse:
+    def __init__(self, status_code=200, text="", json_data=None):
+        self.status_code = status_code
+        self.text = text
+        self._json = json_data
+
+    def json(self):
+        return self._json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError("error", request=httpx.Request("GET", "https://x/"),
+                                        response=self)
+
+
+def _fake_seo_client(psi_payload=None, fail_url=None, psi_delay=0.0):
+    """Fake httpx.AsyncClient for run_seo_sync: HTML for pages, a canned
+    payload for PageSpeed, optionally a hard failure on one page URL."""
+    import asyncio
+
+    calls: list[str] = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            url = str(url)
+            if "pagespeedonline" in url:
+                calls.append(url)
+                if psi_delay:
+                    await asyncio.sleep(psi_delay)
+                params = kwargs.get("params", {})
+                calls.append(f"psi:{params.get('strategy')}")
+                return _FakeSeoResponse(200, json_data=psi_payload)
+            if fail_url is not None and url == fail_url:
+                raise RuntimeError("boom")
+            return _FakeSeoResponse(200, text=(
+                "<html><head><title>A fine page title here</title>"
+                "<meta name=\"description\" content=\"A fine description here.\">"
+                "<link rel=\"canonical\" href=\"https://example.test/\">"
+                "</head><body><h1>Hi</h1></body></html>"))
+
+    FakeClient.calls = calls  # type: ignore[attr-defined]
+    return FakeClient
+
+
+def test_seo_sync_with_null_psi_payload_saves_page_and_returns_201(client, monkeypatch):
+    import app.services.seo as seo_service
+
+    monkeypatch.setenv("PSI_API_KEY", "dummy-test-key")
+    monkeypatch.setattr(seo_service.httpx, "AsyncClient",
+                        _fake_seo_client(psi_payload={"lighthouseResult": None}))
+    project_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync", json={
+        "urls": ["https://example.test/"]})
+    assert r.status_code == 201, r.text
+    snap = r.json()
+    assert snap["pages_checked"] == 1
+    assert snap["avg_mobile_score"] is None
+    pages = client.get(f"/api/v1/projects/{project_id}/seo/pages",
+                       params={"snapshot_id": snap["id"]}).json()
+    assert len(pages) == 1
+    assert pages[0]["mobile_score"] is None
+
+
+def test_seo_sync_saves_finished_pages_when_a_later_page_fails(client, monkeypatch):
+    import app.services.seo as seo_service
+
+    monkeypatch.setattr(seo_service.httpx, "AsyncClient",
+                        _fake_seo_client(fail_url="https://example.test/bad"))
+    project_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync", json={
+        "urls": ["https://example.test/ok", "https://example.test/bad",
+                 "https://example.test/also-ok"]})
+    assert r.status_code == 201, r.text
+    snap = r.json()
+    assert snap["pages_checked"] == 3
+    pages = client.get(f"/api/v1/projects/{project_id}/seo/pages",
+                       params={"snapshot_id": snap["id"]}).json()
+    assert len(pages) == 3
+    by_url = {p["url"]: p for p in pages}
+    assert by_url["https://example.test/ok"]["status_code"] == 200
+    assert any(i["code"] == "page_check_failed"
+               for i in by_url["https://example.test/bad"]["issues"])
+    assert by_url["https://example.test/also-ok"]["status_code"] == 200
+
+
+def test_seo_sync_runs_mobile_and_desktop_pagespeed_concurrently(client, monkeypatch):
+    import time
+
+    import app.services.seo as seo_service
+
+    full = {"lighthouseResult": {"categories": {"performance": {"score": 0.8}},
+                                 "audits": {"largest-contentful-paint": {"numericValue": 1000}}}}
+    monkeypatch.setenv("PSI_API_KEY", "dummy-test-key")
+    fake = _fake_seo_client(psi_payload=full, psi_delay=0.5)
+    monkeypatch.setattr(seo_service.httpx, "AsyncClient", fake)
+    project_id = _project(client)
+    started = time.monotonic()
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync", json={
+        "urls": ["https://example.test/"]})
+    elapsed = time.monotonic() - started
+    assert r.status_code == 201, r.text
+    assert r.json()["avg_mobile_score"] == 80.0
+    assert r.json()["avg_desktop_score"] == 80.0
+    assert "psi:mobile" in fake.calls and "psi:desktop" in fake.calls
+    # Sequential would take ~1.0s (two 0.5s calls); concurrent takes ~0.5s.
+    assert elapsed < 0.9, elapsed
