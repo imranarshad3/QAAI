@@ -1,12 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { useAction, useAsync } from "../lib/hooks";
 import type {
   SeoIssueGroup,
   SeoPageCheck,
-  SeoSnapshot,
   SeoStatus,
   SeoSummary,
+  SeoSyncJob,
   SeoTrendDay,
 } from "../lib/types";
 import { useProjects } from "../project";
@@ -33,6 +33,8 @@ function Body({ projectId }: { projectId: string }) {
   const { project } = useProjects();
   const [range, setRange] = useState(30);
   const [syncNote, setSyncNote] = useState("");
+  const [job, setJob] = useState<SeoSyncJob | null>(null);
+  const [jobError, setJobError] = useState<Error | undefined>(undefined);
 
   const status = useAsync(
     (signal) => api.get<SeoStatus>(`/projects/${projectId}/seo/status`, undefined, signal),
@@ -65,17 +67,50 @@ function Body({ projectId }: { projectId: string }) {
     issues.reload();
   };
 
+  // A full 10-page sync takes minutes (each page is a self-crawl plus two
+  // PageSpeed calls), far longer than a browser fetch will wait — so the
+  // check always runs in the background: POST returns 202 immediately with
+  // a job, and this polls the job every 3s until it finishes or fails.
+  // The synchronous endpoint is kept for API callers and 1-page checks.
   const sync = useAction(async () => {
     setSyncNote("");
-    const snap = await api.post<SeoSnapshot>(`/projects/${projectId}/seo/sync`, {
-      urls: [],
-    });
-    setSyncNote(
-      `Checked ${snap.pages_checked} pages, ${snap.pages_with_issues} with issues.` +
-        (snap.notes ? ` ${snap.notes}` : ""),
-    );
-    reloadAll();
+    setJobError(undefined);
+    const started = await api.post<SeoSyncJob>(
+      `/projects/${projectId}/seo/sync`, { urls: [] }, { background: true });
+    setJob(started);
   });
+
+  useEffect(() => {
+    if (!job || job.state !== "running") return;
+    const poll = async () => {
+      try {
+        const current = await api.get<SeoSyncJob>(
+          `/projects/${projectId}/seo/sync-jobs/${job.id}`);
+        setJob(current);
+        if (current.state === "done") {
+          setSyncNote(
+            `Checked ${current.pages_checked} pages, ${current.pages_with_issues} with issues.`,
+          );
+          reloadAll();
+        } else if (current.state === "failed") {
+          setJobError(new Error(current.error || "SEO check failed."));
+          reloadAll();
+        }
+      } catch (err: unknown) {
+        // Polling itself failed (e.g. the server restarted and the job is
+        // gone): stop, say so honestly, and refresh — the snapshot still
+        // shows every page the check had finished.
+        setJobError(err instanceof Error ? err : new Error(String(err)));
+        setJob(null);
+        reloadAll();
+      }
+    };
+    const timer = window.setInterval(poll, 3000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.id, job?.state, projectId]);
+
+  const syncRunning = job?.state === "running";
 
   const psi = status.data?.connections.find((c) => c.source === "pagespeed");
   const gsc = status.data?.connections.find((c) => c.source === "gsc");
@@ -106,16 +141,35 @@ function Body({ projectId }: { projectId: string }) {
       </div>
 
       <div className="row-wrap">
-        <button className="btn btn-primary" onClick={() => sync.run()} disabled={sync.pending}>
-          {sync.pending ? "Running SEO check…" : "Run SEO check"}
+        <button
+          className="btn btn-primary"
+          onClick={() => sync.run()}
+          disabled={sync.pending || syncRunning}
+        >
+          {syncRunning
+            ? `Checking… ${job?.pages_checked ?? 0} of ${job?.pages_total ?? 10} pages`
+            : sync.pending
+              ? "Starting SEO check…"
+              : "Run SEO check"}
         </button>
         <span className="small muted">
-          Checks up to 10 pages from the active environment. PageSpeed needs a
-          PSI_API_KEY on the server; without it only the on-page checks run.
+          Checks up to 10 pages from the active environment, in the background —
+          you can keep working while it runs. PageSpeed needs a PSI_API_KEY on
+          the server; without it only the on-page checks run. On the free tier
+          the server sleeps after 15 idle minutes, which stops a running check;
+          pages it already finished stay saved.
         </span>
       </div>
 
       {sync.error ? <ErrorNote error={sync.error} /> : null}
+      {jobError ? <ErrorNote error={jobError} /> : null}
+      {syncRunning ? (
+        <Note>
+          SEO check running in the background — {job?.pages_checked ?? 0} of{" "}
+          {job?.pages_total ?? 10} pages checked so far. This page refreshes
+          itself when it finishes.
+        </Note>
+      ) : null}
       {syncNote ? <Note>{syncNote}</Note> : null}
       {!status.data?.psi_configured && (
         <Note tone="warn">

@@ -455,6 +455,17 @@ export interface SeoPageCheck {
   issues: SeoIssue[];
 }
 
+export interface SeoSyncJob {
+  id: string;
+  project_id: string;
+  snapshot_id: string;
+  state: "running" | "done" | "failed";
+  pages_checked: number;
+  pages_total: number;
+  pages_with_issues: number;
+  error: string;
+}
+
 export interface SeoSnapshot {
   id: string;
   project_id: string;

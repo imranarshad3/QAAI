@@ -292,16 +292,14 @@ async def _check_page(url: str, client: httpx.AsyncClient,
     return page, mobile_score, desktop_score, issues, psi_errors
 
 
-async def run_seo_sync(session: Session, project_id: str, urls: list[str],
-                       psi_api_key: str | None = None,
-                       environment_id: str | None = None) -> SeoSnapshot:
-    """Run one SEO sync: self-crawl every URL, PageSpeed when a key exists.
+def create_seo_snapshot(session: Session, project_id: str,
+                        environment_id: str | None,
+                        psi_api_key: str | None) -> SeoSnapshot:
+    """Create and commit one snapshot row.
 
-    Durability: the snapshot is committed before any slow call, and each
-    finished page is committed as it completes. The request session rolls
-    back on any error, so without this a single bad page (or a slow PSI
-    call that fails) used to discard the whole sync — snapshot included —
-    and the caller got a 500 with nothing saved.
+    The snapshot is committed immediately, before any slow call: a background
+    sync creates it up front so the caller can poll progress against it, and
+    a sync that dies mid-way still leaves its finished pages visible.
     """
     snapshot = SeoSnapshot(
         project_id=project_id, environment_id=environment_id,
@@ -310,6 +308,32 @@ async def run_seo_sync(session: Session, project_id: str, urls: list[str],
     session.add(snapshot)
     session.flush()
     session.commit()  # snapshot exists even if the sync dies below
+    return snapshot
+
+
+async def run_seo_sync(session: Session, project_id: str, urls: list[str],
+                       psi_api_key: str | None = None,
+                       environment_id: str | None = None,
+                       snapshot_id: str | None = None) -> SeoSnapshot:
+    """Run one SEO sync: self-crawl every URL, PageSpeed when a key exists.
+
+    Durability: the snapshot is committed before any slow call, and each
+    finished page is committed as it completes. The request session rolls
+    back on any error, so without this a single bad page (or a slow PSI
+    call that fails) used to discard the whole sync — snapshot included —
+    and the caller got a 500 with nothing saved.
+
+    A background sync passes snapshot_id for a snapshot created (and
+    committed) up front; a synchronous sync passes none and one is created
+    here. The snapshot must belong to this project.
+    """
+    if snapshot_id is not None:
+        snapshot = session.get(SeoSnapshot, snapshot_id)
+        if snapshot is None or snapshot.project_id != project_id:
+            raise ValueError(f"Unknown SEO snapshot {snapshot_id}")
+    else:
+        snapshot = create_seo_snapshot(session, project_id, environment_id,
+                                       psi_api_key)
     mobile_scores: list[float] = []
     desktop_scores: list[float] = []
     psi_errors: list[str] = []

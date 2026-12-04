@@ -242,9 +242,11 @@ class _FakeSeoResponse:
                                         response=self)
 
 
-def _fake_seo_client(psi_payload=None, fail_url=None, psi_delay=0.0):
+def _fake_seo_client(psi_payload=None, fail_url=None, psi_delay=0.0, page_delay=0.0):
     """Fake httpx.AsyncClient for run_seo_sync: HTML for pages, a canned
-    payload for PageSpeed, optionally a hard failure on one page URL."""
+    payload for PageSpeed, optionally a hard failure on one page URL.
+    page_delay sleeps before each page fetch, so a background sync is still
+    running when the test first polls it."""
     import asyncio
 
     calls: list[str] = []
@@ -270,6 +272,8 @@ def _fake_seo_client(psi_payload=None, fail_url=None, psi_delay=0.0):
                 return _FakeSeoResponse(200, json_data=psi_payload)
             if fail_url is not None and url == fail_url:
                 raise RuntimeError("boom")
+            if page_delay:
+                await asyncio.sleep(page_delay)
             return _FakeSeoResponse(200, text=(
                 "<html><head><title>A fine page title here</title>"
                 "<meta name=\"description\" content=\"A fine description here.\">"
@@ -342,3 +346,126 @@ def test_seo_sync_runs_mobile_and_desktop_pagespeed_concurrently(client, monkeyp
     assert "psi:mobile" in fake.calls and "psi:desktop" in fake.calls
     # Sequential would take ~1.0s (two 0.5s calls); concurrent takes ~0.5s.
     assert elapsed < 0.9, elapsed
+
+
+# --- background sync jobs -------------------------------------------------
+
+def _poll_job(client, project_id, job_id, timeout=15.0):
+    """Poll a sync job until it leaves 'running'. Returns (final job, states
+    seen along the way) so tests can prove progress was visible, not just
+    the final state."""
+    import time
+
+    seen: list[str] = []
+    deadline = time.monotonic() + timeout
+    while True:
+        r = client.get(f"/api/v1/projects/{project_id}/seo/sync-jobs/{job_id}")
+        assert r.status_code == 200, r.text
+        job = r.json()
+        if job["state"] not in seen:
+            seen.append(job["state"])
+        if job["state"] in ("done", "failed"):
+            return job, seen
+        assert time.monotonic() < deadline, f"job stuck running: {job}"
+        time.sleep(0.1)
+
+
+def test_background_sync_returns_202_and_completes(client, monkeypatch):
+    """Starting a background sync returns immediately (202) with a job id
+    and the snapshot id; the sync then finishes on the server loop and
+    polling reports done with the real snapshot."""
+    import app.services.seo as seo_service
+
+    monkeypatch.setattr(seo_service.httpx, "AsyncClient", _fake_seo_client())
+    project_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync?background=true",
+                    json={"urls": ["https://example.test/"]})
+    assert r.status_code == 202, r.text
+    job = r.json()
+    assert job["state"] == "running"
+    assert job["snapshot_id"]
+    assert job["pages_total"] == 1
+    assert job["pages_checked"] == 0
+    done, _seen = _poll_job(client, project_id, job["id"])
+    assert done["state"] == "done"
+    assert done["pages_checked"] == 1
+    assert done["snapshot_id"] == job["snapshot_id"]
+    assert done["error"] == ""
+    summary = client.get(f"/api/v1/projects/{project_id}/seo/summary").json()
+    assert summary["pages_checked"] == 1
+    assert summary["latest_snapshot"]["id"] == job["snapshot_id"]
+
+
+def test_background_sync_poll_shows_progress_then_done(client, monkeypatch):
+    """While a 3-page sync runs, polling shows 'running' with pages_checked
+    climbing; at the end it is 'done' with all 3 pages saved."""
+    import app.services.seo as seo_service
+
+    monkeypatch.setattr(seo_service.httpx, "AsyncClient",
+                        _fake_seo_client(page_delay=0.4))
+    project_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync?background=true",
+                    json={"urls": ["https://example.test/1", "https://example.test/2",
+                                   "https://example.test/3"]})
+    assert r.status_code == 202, r.text
+    job_id = r.json()["id"]
+    done, seen = _poll_job(client, project_id, job_id)
+    assert "running" in seen  # progress was visible mid-run, not just at the end
+    assert done["state"] == "done"
+    assert done["pages_checked"] == 3
+    pages = client.get(f"/api/v1/projects/{project_id}/seo/pages",
+                       params={"snapshot_id": done["snapshot_id"]}).json()
+    assert len(pages) == 3
+
+
+def test_background_sync_reports_failure_not_success(client, monkeypatch):
+    """If the sync itself blows up, the job reports 'failed' with the
+    error, the snapshot notes say the sync failed, and nothing pretends
+    the check succeeded."""
+    import app.services.seo as seo_service
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(seo_service, "run_seo_sync", boom)
+    project_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync?background=true",
+                    json={"urls": ["https://example.test/"]})
+    assert r.status_code == 202, r.text
+    failed, _seen = _poll_job(client, project_id, r.json()["id"])
+    assert failed["state"] == "failed"
+    assert "kaboom" in failed["error"]
+    assert failed["pages_checked"] == 0
+    summary = client.get(f"/api/v1/projects/{project_id}/seo/summary").json()
+    assert summary["latest_snapshot"]["id"] == failed["snapshot_id"]
+    assert "kaboom" in summary["latest_snapshot"]["notes"]
+    assert summary["pages_checked"] == 0
+
+
+def test_sync_job_poll_unknown_or_other_project_is_404(client):
+    project_id = _project(client)
+    assert client.get(
+        f"/api/v1/projects/{project_id}/seo/sync-jobs/does-not-exist").status_code == 404
+    other_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync?background=true",
+                    json={"urls": ["https://seo-test.invalid/unreachable"]})
+    assert r.status_code == 202, r.text
+    job_id = r.json()["id"]
+    # Same job id under a different project must not leak.
+    assert client.get(
+        f"/api/v1/projects/{other_id}/seo/sync-jobs/{job_id}").status_code == 404
+    done, _seen = _poll_job(client, project_id, job_id)
+    assert done["state"] == "done"
+
+
+def test_sync_without_background_flag_stays_synchronous(client, monkeypatch):
+    """The default (no ?background) still awaits the sync and returns 201
+    with the finished snapshot, exactly as before."""
+    import app.services.seo as seo_service
+
+    monkeypatch.setattr(seo_service.httpx, "AsyncClient", _fake_seo_client())
+    project_id = _project(client)
+    r = client.post(f"/api/v1/projects/{project_id}/seo/sync",
+                    json={"urls": ["https://example.test/"]})
+    assert r.status_code == 201, r.text
+    assert r.json()["pages_checked"] == 1
