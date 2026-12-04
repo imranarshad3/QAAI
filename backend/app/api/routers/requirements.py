@@ -14,7 +14,7 @@ from app.api.deps import ActorDep, SessionDep, require_in_project, require_proje
 from app.api.schemas import ExtractIn, RequirementIn, RequirementPatch
 from app.audit import record
 from app.config import get_settings
-from app.enums import AgentType, ProcessingStatus, RequirementStatus
+from app.enums import AgentType, ProcessingStatus, RequirementStatus, coerce_priority
 from app.errors import Conflict, ValidationFailed
 from app.models import Requirement, RequirementDocument
 from app.services.docs_extract import (
@@ -155,7 +155,7 @@ async def extract_requirements(project_id: str, body: ExtractIn, session: Sessio
             external_key=item.external_key, title=item.title,
             description=item.description,
             acceptance_criteria=[c.model_dump() for c in item.acceptance_criteria],
-            priority=item.priority, risk_score=item.risk_score,
+            priority=coerce_priority(item.priority), risk_score=item.risk_score,
             confidence=item.confidence, ambiguities=item.ambiguities,
             # Conflicts are reported for the document as a whole; attach the ones
             # that name this requirement so the UI can show them in place.

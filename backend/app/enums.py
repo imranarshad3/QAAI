@@ -29,6 +29,19 @@ class Priority(StrEnum):
     low = "low"
 
 
+def coerce_priority(value: object) -> Priority:
+    """Normalize an AI-output or suggestion priority (a plain string) to the enum.
+
+    SQLModel keeps a plain ``str`` on the model when one is assigned, which then
+    trips Pydantic's enum-serializer warning on responses. Unknown values fall
+    back to medium instead of failing generation.
+    """
+    try:
+        return Priority(str(value).strip().lower())
+    except ValueError:
+        return Priority.medium
+
+
 class RequirementStatus(StrEnum):
     draft = "draft"
     needs_review = "needs_review"

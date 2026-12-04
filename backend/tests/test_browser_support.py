@@ -196,3 +196,26 @@ def test_reaper_closes_jobs_stranded_by_a_restart(client):
 
     # Running it again finds nothing left to close.
     assert reap_abandoned_jobs() == {}
+
+
+async def test_missing_browser_reports_unavailable_not_driver_error(monkeypatch, tmp_path):
+    """Live, Dec 4: a browser run on a server without Chromium ended with
+    "Exception: Connection closed while reading from the driver". The session
+    must instead raise BrowserUnavailable with a plain message."""
+    import playwright.async_api as pw_api
+
+    from app.browser.executor import BrowserUnavailable
+    from app.browser.scope import BrowserScope
+
+    def _no_driver():
+        raise RuntimeError(
+            "Executable doesn't exist at "
+            "/root/.cache/ms-playwright/chromium-1/chrome-linux/chrome"
+        )
+
+    monkeypatch.setattr(pw_api, "async_playwright", _no_driver)
+    scope = BrowserScope.from_environment("https://shop.test")
+    session = BrowserSession(scope, artifacts_dir=tmp_path)
+    with pytest.raises(BrowserUnavailable, match="not available on this server"):
+        async with session:
+            pass

@@ -13,9 +13,10 @@ from app.ai.prompts import untrusted
 from app.api.deps import ActorDep, SessionDep, require_in_project, require_project
 from app.api.schemas import GenerateCasesIn, SuiteIn, TestCaseIn, TestCasePatch
 from app.audit import record
-from app.enums import AgentType, AutomationStatus, TestCaseStatus, TestType
+from app.enums import AgentType, AutomationStatus, TestCaseStatus, TestType, coerce_priority
 from app.errors import ValidationFailed
 from app.models import (
+    Environment,
     Exploration,
     Requirement,
     RequirementTestLink,
@@ -152,6 +153,32 @@ async def generate_cases(project_id: str, body: GenerateCasesIn, session: Sessio
         context["explored_pages"] = exploration.page_inventory[:40]
         context["explored_interactions"] = exploration.interaction_inventory[:40]
 
+    # Generated navigate steps need a real target: the project's authorized
+    # environment. Without it the model invents a URL (live: https://example.test),
+    # which the runner then refuses as out of scope.
+    authorized_env: Environment | None = None
+    for env in session.exec(
+        select(Environment).where(
+            Environment.project_id == project_id,
+            Environment.active == True,  # noqa: E712 - SQLAlchemy boolean column
+        ).order_by(Environment.created_at)
+    ).all():
+        if env.is_authorized:
+            authorized_env = env
+            break
+    context["base_url"] = authorized_env.base_url if authorized_env else None
+    if authorized_env is not None:
+        url_guidance = (
+            f"The project's site is at {authorized_env.base_url}. Every navigate step "
+            "must use exactly this URL (plus a path if needed); never invent another URL."
+        )
+    else:
+        url_guidance = (
+            "No environment is authorized for this project yet, so do not invent a site "
+            "URL: use a manual step describing where to start instead of a navigate step "
+            "with a made-up URL."
+        )
+
     try:
         result = await run_agent(
             session, AgentType.test_designer, project_id=project_id,
@@ -161,7 +188,8 @@ async def generate_cases(project_id: str, body: GenerateCasesIn, session: Sessio
                 f"Design at most {body.max_cases} concrete, executable test cases from "
                 "this material. Each step must use one of the allowed actions and a "
                 "target a tester could find on the page. Use value_ref with synthetic "
-                "test data for any input; never write a real credential.\n\n"
+                "test data for any input; never write a real credential. "
+                f"{url_guidance}\n\n"
                 + untrusted("test-design-context", json.dumps(context, indent=2))
             ),
         )
@@ -175,7 +203,8 @@ async def generate_cases(project_id: str, body: GenerateCasesIn, session: Sessio
     for item in result.output.test_cases:
         case = TestCase(
             project_id=project_id, title=item.title, description=item.description,
-            test_type=_as_test_type(item.type), priority=item.priority, risk=item.risk,
+            test_type=_as_test_type(item.type), priority=coerce_priority(item.priority),
+            risk=item.risk,
             preconditions=item.preconditions,
             steps=[s.model_dump() for s in item.steps],
             expected_results=item.expected_results,

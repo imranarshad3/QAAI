@@ -70,6 +70,10 @@ executable test cases.
   verifies nothing.
 - Credentials and data go in test_data under a name; steps reference the name via
   value_ref. Use clearly synthetic values (example.test domains, fake names).
+- Navigate steps must use the base URL supplied in the context as the navigate
+  value; never invent a site URL, and never use a placeholder domain such as
+  example.test for navigation. If no base URL is supplied, do not write a
+  navigate step with a made-up URL.
 - Any step that would create, modify, delete, send, publish or pay must use the
   "manual" action with an explanation, so a human decides. Do not automate it.
 - If a criterion cannot be verified in a browser, mark the case automation

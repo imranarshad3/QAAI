@@ -36,6 +36,7 @@ from app.enums import (
     ExplorationStatus,
     RunStatus,
     TestCaseStatus,
+    coerce_priority,
 )
 from app.errors import Conflict, ValidationFailed
 from app.models import (
@@ -486,7 +487,7 @@ def approve_explored_tests(exploration_id: str, body: ApproveExploredTestsIn,
             description=item.get("rationale", ""),
             preconditions=[], steps=item.get("steps", []),
             expected_results=item.get("expected_results", []),
-            priority=item.get("priority", "medium"),
+            priority=coerce_priority(item.get("priority", "medium")),
             # Approval gating lives on the run; the tag keeps the warning visible.
             tags=["from-exploration"] + (
                 ["needs-approval"] if item.get("requires_approval") else []

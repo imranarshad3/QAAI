@@ -67,6 +67,15 @@ class RunCancelled(Exception):
     """Raised when a cancel flag is observed between steps."""
 
 
+class BrowserUnavailable(RuntimeError):
+    """No browser can be started on this server (e.g. Chromium is not installed).
+
+    The runner records this as the run's error summary, so the message must say
+    plainly that the server has no browser instead of leaking a driver error
+    such as "Connection closed while reading from the driver".
+    """
+
+
 class BrowserSession:
     """One isolated browser context for one run or exploration."""
 
@@ -110,13 +119,24 @@ class BrowserSession:
     async def __aenter__(self) -> BrowserSession:
         from playwright.async_api import async_playwright
 
-        self._pw = await async_playwright().start()
-        launcher = getattr(self._pw, self.engine, None)
-        if launcher is None:
-            await self._pw.stop()
-            raise ValueError(f"Unsupported browser engine '{self.engine}'.")
+        try:
+            self._pw = await async_playwright().start()
+            launcher = getattr(self._pw, self.engine, None)
+            if launcher is None:
+                raise ValueError(f"Unsupported browser engine '{self.engine}'.")
 
-        self._browser = await launcher.launch(headless=self.headless)
+            self._browser = await launcher.launch(headless=self.headless)
+        except ValueError:
+            # Config error, not a missing browser: keep the original exception.
+            await self._stop_driver()
+            raise
+        except Exception as exc:  # noqa: BLE001 - any launch failure means no browser
+            await self._stop_driver()
+            detail = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
+            raise BrowserUnavailable(
+                "Browser is not available on this server: Chromium could not be "
+                f"started ({detail}). Browser runs cannot execute here."
+            ) from exc
         self.browser_version = f"{self.engine} {self._browser.version}"
         self._context = await self._browser.new_context(
             viewport={"width": self.viewport[0], "height": self.viewport[1]},
@@ -134,6 +154,17 @@ class BrowserSession:
         self.page = await self._context.new_page()
         self._wire_listeners(self.page)
         return self
+
+    async def _stop_driver(self) -> None:
+        """Stop the Playwright driver after a failed start; never raise here."""
+        stop = getattr(self._pw, "stop", None)
+        self._pw = None
+        if stop is None:
+            return
+        try:
+            await stop()
+        except Exception:  # noqa: BLE001 - teardown must not mask the real error
+            pass
 
     async def __aexit__(self, *_exc: Any) -> None:
         # Close in order; a failure in one must not strand the others.
